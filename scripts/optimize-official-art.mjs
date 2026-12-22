@@ -19,6 +19,12 @@ async function main() {
   for (const inputPath of files) {
     const name = path.basename(inputPath, path.extname(inputPath)) + '.webp';
     const outputPath = path.join(OUTPUT, name);
+    // A copy in small/originals/ means the thumbnail was hand-cropped; don't overwrite it.
+    try {
+      await fs.access(path.join(OUTPUT, 'originals', name));
+      console.log(`  skip ${name} (custom crop)`);
+      continue;
+    } catch {}
     try {
       const meta = await sharp(inputPath).metadata();
       const maxW = 800;

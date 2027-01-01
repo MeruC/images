@@ -11,35 +11,44 @@ const IMAGE_EXTS = new Set(['.webp', '.jpg', '.jpeg', '.png']);
 const MAX_BYTES = 25 * 1024 * 1024;
 const mib = bytes => (bytes / 1024 / 1024).toFixed(1) + ' MiB';
 
-// Recompresses an oversized PNG in place. Only written if every decoded pixel is unchanged.
+const pixels = input => sharp(input).ensureAlpha().toColourspace('rgb16').raw({ depth: 'ushort' }).toBuffer();
+
+// Shrinks an oversized PNG without changing any decoded pixel: recompresses it as PNG, and if that
+// is still too big, converts it to lossless WebP. Returns the path of the file to use, or null.
 async function shrinkOversized(file) {
   const label = path.basename(file);
   const original = await fs.readFile(file);
-  if (original.length <= MAX_BYTES) return true;
+  if (original.length <= MAX_BYTES) return file;
 
   if (path.extname(file).toLowerCase() !== '.png') {
     console.error(`  TOO BIG ${label}: ${mib(original.length)} (only PNG can be shrunk losslessly)`);
-    return false;
+    return null;
   }
 
   console.log(`  ${label} is ${mib(original.length)}, recompressing losslessly...`);
-  const smaller = await losslessCompressPng(original);
-  const pixels = input => sharp(input).ensureAlpha().toColourspace('rgb16').raw({ depth: 'ushort' }).toBuffer();
-  const [before, after] = await Promise.all([pixels(original), pixels(smaller)]);
+  const before = await pixels(original);
+  const unchanged = async buffer => before.equals(await pixels(buffer));
 
-  if (!before.equals(after)) {
-    console.error(`  ERROR ${label}: pixels differ after recompression, file left untouched`);
-    return false;
+  const png = await losslessCompressPng(original);
+  if (png.length <= MAX_BYTES && await unchanged(png)) {
+    await fs.writeFile(file, png);
+    console.log(`  ${label}: ${mib(original.length)} → ${mib(png.length)}, pixels identical`);
+    return file;
   }
-  if (smaller.length < original.length) await fs.writeFile(file, smaller);
 
-  const size = Math.min(smaller.length, original.length);
-  if (size > MAX_BYTES) {
-    console.error(`  TOO BIG ${label}: still ${mib(size)} after lossless recompression`);
-    return false;
+  // exact keeps the colour of fully transparent pixels, which WebP otherwise discards.
+  const webp = await sharp(original).keepMetadata().webp({ lossless: true, exact: true, effort: 6 }).toBuffer();
+  if (webp.length > MAX_BYTES || !(await unchanged(webp))) {
+    console.error(`  TOO BIG ${label}: no lossless version under ${mib(MAX_BYTES)} with identical pixels, file left untouched`);
+    return null;
   }
-  console.log(`  ${label}: ${mib(original.length)} → ${mib(size)}, pixels identical`);
-  return true;
+
+  const target = file.slice(0, -path.extname(file).length) + '.webp';
+  await fs.writeFile(target, webp, { flag: 'wx' }); // fails rather than overwrite an existing file
+  await fs.unlink(file);
+  console.log(`  ${label}: ${mib(original.length)} → ${mib(webp.length)} as lossless WebP, pixels identical`);
+  console.log(`  >> RENAMED to ${path.basename(target)}: update file_name in uttu/src/data/official-art.ts`);
+  return target;
 }
 
 async function main() {
@@ -51,11 +60,15 @@ async function main() {
     .map(e => path.join(SOURCE, e.name));
 
   let total = 0, errors = 0;
-  for (const inputPath of files) {
+  for (const sourcePath of files) {
+    // An oversized file that can't be shrunk still gets a thumbnail.
+    let inputPath = sourcePath;
     try {
-      if (!(await shrinkOversized(inputPath))) errors++;
+      const shrunk = await shrinkOversized(sourcePath);
+      if (shrunk) inputPath = shrunk;
+      else errors++;
     } catch (err) {
-      console.error(`  ERROR ${path.basename(inputPath)}: ${err.message}`);
+      console.error(`  ERROR ${path.basename(sourcePath)}: ${err.message}`);
       errors++;
     }
 
